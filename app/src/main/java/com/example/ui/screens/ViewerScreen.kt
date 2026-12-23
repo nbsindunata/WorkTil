@@ -6,6 +6,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.horizontalScroll
@@ -63,13 +64,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -123,21 +129,46 @@ fun ViewerScreen(
     var isLoading by remember { mutableStateOf(true) }
 
     var scale by remember { mutableFloatStateOf(1f) }
-    val transformState = rememberTransformableState { zoomChange, _, _ ->
-        scale = (scale * zoomChange).coerceIn(1f, 3.2f)
+    var offset by remember { mutableStateOf(Offset.Zero) }
+    var imageBoxSize by remember { mutableStateOf(IntSize.Zero) }
+
+    fun clampViewerOffset(raw: Offset, targetScale: Float, bmp: Bitmap?): Offset {
+        if (targetScale <= 1.01f || bmp == null || imageBoxSize.width <= 0 || imageBoxSize.height <= 0) {
+            return Offset.Zero
+        }
+        val fitScale = minOf(
+            imageBoxSize.width.toFloat() / bmp.width.coerceAtLeast(1),
+            imageBoxSize.height.toFloat() / bmp.height.coerceAtLeast(1)
+        )
+        val dispW = bmp.width * fitScale * targetScale
+        val dispH = bmp.height * fitScale * targetScale
+        val maxX = ((dispW - imageBoxSize.width) / 2f).coerceAtLeast(0f)
+        val maxY = ((dispH - imageBoxSize.height) / 2f).coerceAtLeast(0f)
+        return Offset(
+            x = raw.x.coerceIn(-maxX, maxX),
+            y = raw.y.coerceIn(-maxY, maxY)
+        )
+    }
+
+    val transformState = rememberTransformableState { zoomChange, panChange, _ ->
+        val nextScale = (scale * zoomChange).coerceIn(1f, 5f)
+        scale = nextScale
+        offset = clampViewerOffset(offset + panChange, nextScale, renderedBmp)
     }
 
     LaunchedEffect(doc.id, pageIndex, darkRead) {
         isLoading = true
+        scale = 1f
+        offset = Offset.Zero
         val file = File(doc.filePath)
         when (doc.docType) {
             DocType.PDF -> {
                 val count = pdfEngine.getPageCount(file)
                 pageCount = count.coerceAtLeast(1)
-                renderedBmp = pdfEngine.renderPage(file, pageIndex.coerceIn(0, pageCount - 1), 1200, darkRead)
+                renderedBmp = pdfEngine.renderPage(file, pageIndex.coerceIn(0, pageCount - 1), 2000, darkRead)
             }
             DocType.IMAGE -> {
-                renderedBmp = imageEngine.decodeFileBitmap(file, 1600)
+                renderedBmp = imageEngine.decodeFileBitmap(file, 2200)
             }
             else -> {
                 previewContent = readerEngine.readPreview(file, doc.docType)
@@ -347,16 +378,45 @@ fun ViewerScreen(
                             }
                         } else {
                             renderedBmp?.let { bmp ->
-                                Image(
-                                    bitmap = bmp.asImageBitmap(),
-                                    contentDescription = doc.name,
-                                    contentScale = ContentScale.Fit,
+                                Box(
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .padding(12.dp)
-                                        .graphicsLayer(scaleX = scale, scaleY = scale)
-                                        .transformable(transformState)
-                                )
+                                        .clipToBounds()
+                                        .transformable(
+                                            state = transformState,
+                                            canPan = { scale > 1.01f }
+                                        )
+                                        .pointerInput(bmp) {
+                                            detectTapGestures(
+                                                onDoubleTap = {
+                                                    if (scale > 1.15f) {
+                                                        scale = 1f
+                                                        offset = Offset.Zero
+                                                    } else {
+                                                        scale = 2.5f
+                                                        offset = Offset.Zero
+                                                    }
+                                                }
+                                            )
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Image(
+                                        bitmap = bmp.asImageBitmap(),
+                                        contentDescription = doc.name,
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(12.dp)
+                                            .onSizeChanged { imageBoxSize = it }
+                                            .graphicsLayer(
+                                                scaleX = scale,
+                                                scaleY = scale,
+                                                translationX = offset.x,
+                                                translationY = offset.y
+                                            )
+                                    )
+                                }
                             } ?: Text(
                                 if (s.lang == AppLanguage.ID) "Tidak dapat menampilkan halaman." else "Unable to render page.",
                                 color = MaterialTheme.colorScheme.onSurfaceVariant

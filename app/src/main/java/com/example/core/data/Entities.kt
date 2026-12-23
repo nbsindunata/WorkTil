@@ -46,9 +46,9 @@ enum class AiMode(val key: String) {
 }
 
 enum class CompressionLevel(val key: String, val jpegQuality: Int, val scaleFactor: Float) {
-    MAX("max", 38, 0.55f),
-    BALANCED("balanced", 64, 0.78f),
-    HIGH("high", 84, 0.95f);
+    MAX("max", 68, 0.80f),
+    BALANCED("balanced", 82, 0.92f),
+    HIGH("high", 92, 1.0f);
 
     companion object {
         fun fromKey(key: String): CompressionLevel =

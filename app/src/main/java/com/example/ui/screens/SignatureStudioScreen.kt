@@ -131,7 +131,7 @@ fun SignatureStudioScreen(
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                val bmp = viewModel.imageEngine.decodeSampledBitmap(uri, 1000)
+                val bmp = viewModel.imageEngine.decodeSampledBitmap(uri, 1600)
                 if (bmp != null) {
                     uploadedRaw = bmp
                     uploadedProcessed = if (removeWhiteBg) {
@@ -476,7 +476,12 @@ fun SignatureStudioScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             bmp?.let {
-                                Image(it.asImageBitmap(), contentDescription = sig.label, modifier = Modifier.fillMaxSize().padding(4.dp))
+                                Image(
+                                    bitmap = it.asImageBitmap(),
+                                    contentDescription = sig.label,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize().padding(4.dp)
+                                )
                             }
                         }
                         Spacer(modifier = Modifier.width(12.dp))
@@ -504,16 +509,41 @@ private fun renderStrokesToBitmap(
     srcH: Int,
     colorInt: Int
 ): Bitmap {
-    val outW = 900
-    val outH = 380
-    val sx = outW.toFloat() / srcW.coerceAtLeast(1)
-    val sy = outH.toFloat() / srcH.coerceAtLeast(1)
+    var minX = Float.MAX_VALUE
+    var minY = Float.MAX_VALUE
+    var maxX = Float.MIN_VALUE
+    var maxY = Float.MIN_VALUE
+    strokes.forEach { pts ->
+        pts.forEach { pt ->
+            if (pt.x < minX) minX = pt.x
+            if (pt.y < minY) minY = pt.y
+            if (pt.x > maxX) maxX = pt.x
+            if (pt.y > maxY) maxY = pt.y
+        }
+    }
+    if (minX > maxX || minY > maxY) {
+        minX = 0f; minY = 0f
+        maxX = srcW.toFloat().coerceAtLeast(100f)
+        maxY = srcH.toFloat().coerceAtLeast(100f)
+    }
+
+    val pad = 20f
+    val cropLeft = minX - pad
+    val cropTop = minY - pad
+    val cropW = (maxX - minX + pad * 2f).coerceAtLeast(48f)
+    val cropH = (maxY - minY + pad * 2f).coerceAtLeast(48f)
+
+    // Uniform scale factor preserves exact 1:1 stroke aspect ratio
+    val uniformScale = (900f / maxOf(cropW, cropH)).coerceIn(1f, 3.5f)
+    val outW = (cropW * uniformScale).toInt().coerceIn(120, 1200)
+    val outH = (cropH * uniformScale).toInt().coerceIn(120, 1200)
+
     val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
     bmp.eraseColor(AndroidColor.TRANSPARENT)
     val canvas = AndroidCanvas(bmp)
     val paint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
         color = colorInt
-        strokeWidth = 10f
+        strokeWidth = 7f * uniformScale
         style = AndroidPaint.Style.STROKE
         strokeCap = AndroidPaint.Cap.ROUND
         strokeJoin = AndroidPaint.Join.ROUND
@@ -521,8 +551,10 @@ private fun renderStrokesToBitmap(
     strokes.forEach { pts ->
         if (pts.size >= 2) {
             val path = AndroidPath()
-            path.moveTo(pts.first().x * sx, pts.first().y * sy)
-            pts.drop(1).forEach { path.lineTo(it.x * sx, it.y * sy) }
+            path.moveTo((pts.first().x - cropLeft) * uniformScale, (pts.first().y - cropTop) * uniformScale)
+            pts.drop(1).forEach {
+                path.lineTo((it.x - cropLeft) * uniformScale, (it.y - cropTop) * uniformScale)
+            }
             canvas.drawPath(path, paint)
         }
     }
@@ -530,16 +562,21 @@ private fun renderStrokesToBitmap(
 }
 
 private fun renderTextToBitmap(text: String, typeface: Typeface, colorInt: Int): Bitmap {
-    val bmp = Bitmap.createBitmap(960, 320, Bitmap.Config.ARGB_8888)
-    bmp.eraseColor(AndroidColor.TRANSPARENT)
-    val canvas = AndroidCanvas(bmp)
     val paint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
         color = colorInt
         textSize = 112f
         this.typeface = typeface
         textAlign = AndroidPaint.Align.CENTER
     }
-    val y = (bmp.height / 2f) - ((paint.descent() + paint.ascent()) / 2f)
-    canvas.drawText(text, bmp.width / 2f, y, paint)
+    val fm = paint.fontMetrics
+    val textW = paint.measureText(text).coerceAtLeast(80f)
+    val textH = (fm.descent - fm.ascent).coerceAtLeast(60f)
+    val outW = (textW + 64f).toInt().coerceIn(180, 1600)
+    val outH = (textH + 40f).toInt().coerceIn(100, 600)
+    val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+    bmp.eraseColor(AndroidColor.TRANSPARENT)
+    val canvas = AndroidCanvas(bmp)
+    val y = (outH / 2f) - ((fm.descent + fm.ascent) / 2f)
+    canvas.drawText(text, outW / 2f, y, paint)
     return bmp
 }

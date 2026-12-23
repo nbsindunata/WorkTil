@@ -25,6 +25,7 @@ import com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 import com.tom_roush.pdfbox.pdmodel.graphics.image.JPEGFactory
 import com.tom_roush.pdfbox.pdmodel.graphics.image.LosslessFactory
+import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -98,8 +99,8 @@ class PdfEngine(private val context: Context) {
                     if (pageIndex < 0 || pageIndex >= renderer.pageCount) return@withContext null
                     renderer.openPage(pageIndex).use { page ->
                         val scale = maxWidthPx.toFloat() / page.width.coerceAtLeast(1)
-                        val w = (page.width * scale).toInt().coerceIn(200, 1800)
-                        val h = (page.height * scale).toInt().coerceIn(200, 2600)
+                        val w = (page.width * scale).toInt().coerceIn(200, 2400)
+                        val h = (page.height * scale).toInt().coerceIn(200, 3400)
                         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                         bmp.eraseColor(Color.WHITE)
                         page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
@@ -274,38 +275,111 @@ class PdfEngine(private val context: Context) {
         ensureInit()
         val before = source.length()
         val quality = level.jpegQuality / 100f
-        val maxSide = (1600 * level.scaleFactor).toInt().coerceIn(600, 1800)
+        val tempOpt = File.createTempFile("wt_opt_", ".pdf", context.cacheDir)
+        val tempRaster = File.createTempFile("wt_ras_", ".pdf", context.cacheDir)
+        var pageCount = 1
 
-        PDDocument().use { dst ->
-            ParcelFileDescriptor.open(source, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                PdfRenderer(pfd).use { renderer ->
-                    for (i in 0 until renderer.pageCount) {
-                        renderer.openPage(i).use { page ->
-                            val ratio = maxSide.toFloat() / maxOf(page.width, page.height).coerceAtLeast(1)
-                            val w = (page.width * ratio).toInt().coerceIn(300, maxSide)
-                            val h = (page.height * ratio).toInt().coerceIn(300, maxSide)
-                            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                            bmp.eraseColor(Color.WHITE)
-                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-
-                            val pdPage = PDPage(PDRectangle(page.width.toFloat(), page.height.toFloat()))
-                            dst.addPage(pdPage)
-                            val pdImg = JPEGFactory.createFromImage(dst, bmp, quality)
-                            PDPageContentStream(dst, pdPage).use { cs ->
-                                cs.drawImage(pdImg, 0f, 0f, pdPage.mediaBox.width, pdPage.mediaBox.height)
+        try {
+            // Stage 1: Recompress oversized opaque embedded images while preserving crisp vector text
+            val maxImgDim = when (level) {
+                CompressionLevel.MAX -> 1400
+                CompressionLevel.BALANCED -> 1850
+                CompressionLevel.HIGH -> 2400
+            }
+            runCatching {
+                PDDocument.load(source).use { doc ->
+                    pageCount = doc.numberOfPages.coerceAtLeast(1)
+                    for (page in doc.pages) {
+                        val resources = page.resources ?: continue
+                        val names = resources.xObjectNames?.toList().orEmpty()
+                        for (name in names) {
+                            runCatching {
+                                val xObj = resources.getXObject(name)
+                                if (xObj is PDImageXObject && !xObj.isStencil && xObj.softMask == null) {
+                                    val origW = xObj.width
+                                    val origH = xObj.height
+                                    if (maxOf(origW, origH) >= 400) {
+                                        val bmp = xObj.image ?: return@runCatching
+                                        val longest = maxOf(bmp.width, bmp.height).coerceAtLeast(1)
+                                        val targetSide = minOf(longest, maxImgDim)
+                                        val scaled = if (longest > targetSide) {
+                                            val r = targetSide.toFloat() / longest
+                                            Bitmap.createScaledBitmap(
+                                                bmp,
+                                                (bmp.width * r).toInt().coerceAtLeast(1),
+                                                (bmp.height * r).toInt().coerceAtLeast(1),
+                                                true
+                                            )
+                                        } else bmp
+                                        val replacement = JPEGFactory.createFromImage(doc, scaled, quality)
+                                        resources.put(name, replacement)
+                                        if (scaled !== bmp) scaled.recycle()
+                                        bmp.recycle()
+                                    }
+                                }
                             }
-                            bmp.recycle()
                         }
                     }
-                    dst.save(destFile)
-                    CompressionResult(
-                        outputFile = destFile,
-                        beforeBytes = before,
-                        afterBytes = destFile.length(),
-                        pageCount = renderer.pageCount
-                    )
+                    doc.save(tempOpt)
                 }
             }
+
+            val optSize = if (tempOpt.exists()) tempOpt.length() else Long.MAX_VALUE
+            if (optSize < (before * 0.85).toLong()) {
+                tempOpt.copyTo(destFile, overwrite = true)
+                return@withContext CompressionResult(destFile, before, destFile.length(), pageCount)
+            }
+
+            // Stage 2: High-DPI crisp page rasterization when PDF is image/path-heavy
+            val targetMaxSide = when (level) {
+                CompressionLevel.MAX -> 1750
+                CompressionLevel.BALANCED -> 2200
+                CompressionLevel.HIGH -> 2600
+            }
+            PDDocument().use { dst ->
+                ParcelFileDescriptor.open(source, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                    PdfRenderer(pfd).use { renderer ->
+                        pageCount = renderer.pageCount.coerceAtLeast(1)
+                        for (i in 0 until renderer.pageCount) {
+                            renderer.openPage(i).use { page ->
+                                val ratio = targetMaxSide.toFloat() / maxOf(page.width, page.height).coerceAtLeast(1)
+                                val w = (page.width * ratio).toInt().coerceIn(400, targetMaxSide)
+                                val h = (page.height * ratio).toInt().coerceIn(400, targetMaxSide)
+                                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                                bmp.eraseColor(Color.WHITE)
+                                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+
+                                val pdPage = PDPage(PDRectangle(page.width.toFloat(), page.height.toFloat()))
+                                dst.addPage(pdPage)
+                                val pdImg = JPEGFactory.createFromImage(dst, bmp, quality)
+                                PDPageContentStream(dst, pdPage).use { cs ->
+                                    cs.drawImage(pdImg, 0f, 0f, pdPage.mediaBox.width, pdPage.mediaBox.height)
+                                }
+                                bmp.recycle()
+                            }
+                        }
+                        dst.save(tempRaster)
+                    }
+                }
+            }
+
+            val rasterSize = if (tempRaster.exists()) tempRaster.length() else Long.MAX_VALUE
+            when {
+                optSize < before && optSize <= rasterSize -> tempOpt.copyTo(destFile, overwrite = true)
+                rasterSize < before -> tempRaster.copyTo(destFile, overwrite = true)
+                optSize < Long.MAX_VALUE && optSize <= before * 1.02 -> tempOpt.copyTo(destFile, overwrite = true)
+                else -> source.copyTo(destFile, overwrite = true)
+            }
+
+            CompressionResult(
+                outputFile = destFile,
+                beforeBytes = before,
+                afterBytes = destFile.length(),
+                pageCount = pageCount
+            )
+        } finally {
+            runCatching { tempOpt.delete() }
+            runCatching { tempRaster.delete() }
         }
     }
 
@@ -451,7 +525,18 @@ class PdfEngine(private val context: Context) {
                                     val bmp = android.graphics.BitmapFactory.decodeFile(path)
                                     if (bmp != null) {
                                         val pdImg = LosslessFactory.createFromImage(doc, bmp)
-                                        cs.drawImage(pdImg, px, py, pw.coerceAtLeast(90f), ph.coerceAtLeast(42f))
+                                        val boxW = pw.coerceAtLeast(24f)
+                                        val boxH = ph.coerceAtLeast(24f)
+                                        val imgRatio = bmp.width.toFloat() / bmp.height.coerceAtLeast(1)
+                                        val boxRatio = boxW / boxH
+                                        val (drawW, drawH) = if (imgRatio > boxRatio) {
+                                            boxW to (boxW / imgRatio)
+                                        } else {
+                                            (boxH * imgRatio) to boxH
+                                        }
+                                        val drawX = px + (boxW - drawW) / 2f
+                                        val drawY = py + (boxH - drawH) / 2f
+                                        cs.drawImage(pdImg, drawX, drawY, drawW, drawH)
                                         bmp.recycle()
                                     }
                                 }

@@ -16,7 +16,18 @@ private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store
 private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 
+object AppCheckStatus {
+    @Volatile
+    var lastInitError: String? = null
+        internal set
+
+    @Volatile
+    var providerName: String = "uninitialized"
+        internal set
+}
+
 fun configureAppCheck(context: Context, intent: Intent?) {
+    AppCheckStatus.lastInitError = null
     try {
         if (FirebaseApp.getApps(context).isEmpty()) {
             FirebaseApp.initializeApp(context)
@@ -42,6 +53,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
             FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
                 DebugAppCheckProviderFactory.getInstance()
             )
+            AppCheckStatus.providerName = "debug"
             Log.d(TAG, "DebugAppCheckProviderFactory installed.")
         } else {
             val resId = context.resources.getIdentifier(
@@ -55,15 +67,21 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                     FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
                         RecaptchaAppCheckProviderFactory.getInstance(siteKey)
                     )
+                    AppCheckStatus.providerName = "recaptcha"
                     Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
                 } else {
-                    Log.e(TAG, "recaptcha_site_key resource string is blank.")
+                    val msg = "recaptcha_site_key resource string is blank."
+                    AppCheckStatus.lastInitError = msg
+                    Log.e(TAG, msg)
                 }
             } else {
-                Log.e(TAG, "recaptcha_site_key string resource not found in package.")
+                val msg = "recaptcha_site_key string resource not found in package."
+                AppCheckStatus.lastInitError = msg
+                Log.e(TAG, msg)
             }
         }
     } catch (e: Exception) {
+        AppCheckStatus.lastInitError = "${e.javaClass.simpleName}: ${e.localizedMessage.orEmpty()}"
         Log.e(TAG, "Failed to initialize Firebase App Check", e)
     }
 }

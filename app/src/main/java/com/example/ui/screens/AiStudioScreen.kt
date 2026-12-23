@@ -35,6 +35,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -78,6 +79,7 @@ fun AiStudioScreen(
     val messages by viewModel.aiMessages.collectAsStateWithLifecycle()
     val aiState by viewModel.aiState.collectAsStateWithLifecycle()
     val attachedName by viewModel.aiAttachedName.collectAsStateWithLifecycle()
+    val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
 
     var mode by remember { mutableStateOf(AiMode.SUMMARY) }
     var prompt by remember { mutableStateOf("") }
@@ -86,8 +88,12 @@ fun AiStudioScreen(
 
     val listState = rememberLazyListState()
     LaunchedEffect(messages.size, aiState) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.size)
+        val lastIdx = when (aiState) {
+            AiUiState.Idle -> messages.size - 1
+            else -> messages.size
+        }
+        if (lastIdx >= 0) {
+            listState.animateScrollToItem(lastIdx)
         }
     }
 
@@ -329,30 +335,51 @@ fun AiStudioScreen(
                                 color = MaterialTheme.colorScheme.errorContainer,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(Icons.Outlined.ErrorOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error)
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = st.message,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onErrorContainer,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    TextButton(onClick = {
-                                        viewModel.dismissAiError()
-                                        if (prompt.isNotBlank() || attachedName != null) {
-                                            viewModel.sendAiPrompt(mode, prompt, targetLang)
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    Row(verticalAlignment = Alignment.Top) {
+                                        Icon(
+                                            Icons.Outlined.ErrorOutline,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.padding(top = 2.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = st.message,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.End
+                                    ) {
+                                        IconButton(onClick = {
+                                            clipboard.setText(AnnotatedString(st.message))
+                                            viewModel.emitMessage(s.copied)
+                                        }) {
+                                            Icon(
+                                                Icons.Outlined.ContentCopy,
+                                                contentDescription = s.copy,
+                                                modifier = Modifier.size(16.dp),
+                                                tint = MaterialTheme.colorScheme.onErrorContainer
+                                            )
                                         }
-                                    }) { Text(s.retry) }
+                                        TextButton(onClick = {
+                                            viewModel.retryLastAiPrompt()
+                                        }) { Text(s.retry) }
+                                    }
                                 }
                             }
                         }
                     }
                     AiUiState.Idle -> Unit
                 }
+            }
+
+            if (isBusy) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
 
             // Attachment badge + Input bar

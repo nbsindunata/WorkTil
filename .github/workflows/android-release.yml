@@ -1,4 +1,4 @@
-name: Build & Release APK
+name: Build & Release (Android + Windows)
 
 on:
   push:
@@ -12,13 +12,15 @@ permissions:
   contents: write
 
 concurrency:
-  group: android-release-${{ github.ref }}
+  group: worktil-release-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  build-release-apk:
-    name: Build WorkTil Release APK
+  build-android-apk:
+    name: Build Android APK
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
 
     steps:
       - name: Checkout repository
@@ -91,12 +93,12 @@ jobs:
             TAG="v1.0.${GITHUB_RUN_NUMBER}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "apk_name=WorkTil-${TAG}.apk" >> "$GITHUB_OUTPUT"
+          echo "apk_name=WorkTil-Android-${TAG}.apk" >> "$GITHUB_OUTPUT"
 
-      - name: Build Release APK
+      - name: Build Android Release APK
         run: ./gradlew :app:assembleRelease --no-daemon --stacktrace
 
-      - name: Prepare APK artifact
+      - name: Prepare APK for Release
         run: |
           mkdir -p dist
           APK_SOURCE=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
@@ -107,7 +109,7 @@ jobs:
           cp "$APK_SOURCE" "dist/${{ steps.meta.outputs.apk_name }}"
           ls -lh dist/
 
-      - name: Publish GitHub Release with APK
+      - name: Publish Android APK to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
@@ -115,5 +117,54 @@ jobs:
           generate_release_notes: true
           make_latest: true
           files: dist/${{ steps.meta.outputs.apk_name }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build-windows-app:
+    name: Build Windows Desktop App
+    needs: build-android-apk
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.12"
+
+      - name: Build Windows portable distributable (WorkTil.exe)
+        shell: pwsh
+        run: gradle -p windows createDistributable --no-daemon --stacktrace
+
+      - name: Zip Windows portable app
+        id: win
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.build-android-apk.outputs.tag }}"
+          $zipName = "WorkTil-Windows-$tag-portable.zip"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $appDir = "windows/build/compose/binaries/main/app/WorkTil"
+          if (-not (Test-Path $appDir)) {
+            Write-Error "Windows distributable folder not found at $appDir"
+            exit 1
+          }
+          Compress-Archive -Path "$appDir/*" -DestinationPath "dist/$zipName" -Force
+          Write-Output "zip_name=$zipName" >> $env:GITHUB_OUTPUT
+          Get-Item "dist/$zipName" | Format-Table Name, Length
+
+      - name: Attach Windows portable ZIP to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build-android-apk.outputs.tag }}
+          name: "WorkTil ${{ needs.build-android-apk.outputs.tag }}"
+          files: dist/${{ steps.win.outputs.zip_name }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

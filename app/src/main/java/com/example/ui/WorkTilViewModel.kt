@@ -6,6 +6,7 @@ import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.app.AppCheckStatus
 import com.example.core.data.AiMessageEntity
 import com.example.core.data.AiMode
 import com.example.core.data.CompressionLevel
@@ -82,6 +83,16 @@ class WorkTilViewModel(application: Application) : AndroidViewModel(application)
 
     private val _aiAttachedText = MutableStateFlow<String?>(null)
     val aiAttachedText: StateFlow<String?> = _aiAttachedText.asStateFlow()
+
+    private data class PendingAiRequest(
+        val mode: AiMode,
+        val userInput: String,
+        val targetLang: String,
+        val attachmentName: String?,
+        val attachmentText: String?
+    )
+
+    private var lastAiRequest: PendingAiRequest? = null
 
     private val _isBusy = MutableStateFlow(false)
     val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
@@ -336,7 +347,7 @@ class WorkTilViewModel(application: Application) : AndroidViewModel(application)
                     repository.saveDocumentRecord(dest.name, dest, DocType.PDF, res.pageCount, "Compressed")
                     emitMessage("Compressed: ${dest.name}")
                 } else if (doc.docType == DocType.IMAGE) {
-                    val bmp = imageEngine.decodeFileBitmap(src, 1800)
+                    val bmp = imageEngine.decodeFileBitmap(src, 2600)
                         ?: throw IllegalStateException("Cannot decode image")
                     val dest = repository.uniqueFile(
                         repository.exportsDir,
@@ -533,9 +544,31 @@ class WorkTilViewModel(application: Application) : AndroidViewModel(application)
             runCatching {
                 val file = File(doc.filePath)
                 val text = when (doc.docType) {
-                    DocType.PDF -> pdfEngine.extractText(file)
+                    DocType.PDF -> {
+                        val embedded = pdfEngine.extractText(file)
+                        if (embedded.isNotBlank()) {
+                            embedded
+                        } else {
+                            // Scanned or rasterized PDF fallback: run on-device OCR on first 3 pages
+                            val totalPages = pdfEngine.getPageCount(file).coerceAtLeast(1)
+                            val pagesToScan = minOf(totalPages, 3)
+                            val sb = StringBuilder()
+                            for (i in 0 until pagesToScan) {
+                                val bmp = pdfEngine.renderPage(file, i, 1400, false)
+                                if (bmp != null) {
+                                    val pageText = runCatching { ocrEngine.recognizeText(bmp) }.getOrDefault("")
+                                    bmp.recycle()
+                                    if (pageText.isNotBlank()) {
+                                        if (sb.isNotEmpty()) sb.append("\n\n")
+                                        sb.append(pageText)
+                                    }
+                                }
+                            }
+                            sb.toString().trim()
+                        }
+                    }
                     DocType.IMAGE -> {
-                        val bmp = imageEngine.decodeFileBitmap(file, 1400)
+                        val bmp = imageEngine.decodeFileBitmap(file, 1600)
                         if (bmp != null) ocrEngine.recognizeText(bmp).also { bmp.recycle() } else ""
                     }
                     else -> readerEngine.readPreview(file, doc.docType).textContent
@@ -563,51 +596,108 @@ class WorkTilViewModel(application: Application) : AndroidViewModel(application)
     fun sendAiPrompt(mode: AiMode, userInput: String, targetLang: String = "English") {
         val trimmed = userInput.trim()
         if (trimmed.isEmpty() && _aiAttachedText.value.isNullOrBlank()) {
-            emitMessage("Enter text or attach a document first.")
+            emitMessage(
+                if (preferences.value.language == AppLanguage.ID) {
+                    "Ketik pertanyaan atau lampirkan dokumen terlebih dahulu."
+                } else {
+                    "Enter text or attach a document first."
+                }
+            )
             return
         }
-        viewModelScope.launch {
-            val attachmentName = _aiAttachedName.value
-            val attachmentText = _aiAttachedText.value
-            val displayPrompt = trimmed.ifBlank { mode.name }
-            repository.addAiMessage("user", mode, displayPrompt, attachmentName)
+        val attachmentName = _aiAttachedName.value
+        val attachmentText = _aiAttachedText.value
+        val displayPrompt = trimmed.ifBlank { mode.name }
+        val req = PendingAiRequest(mode, displayPrompt, targetLang, attachmentName, attachmentText)
+        lastAiRequest = req
 
-            _aiState.value = AiUiState.Loading
-            try {
-                val fullText = aiEngine.streamResponse(
-                    mode = mode,
-                    userInput = displayPrompt,
-                    attachedDocumentText = attachmentText,
-                    attachedName = attachmentName,
-                    language = preferences.value.language,
-                    targetTranslationLang = targetLang,
-                    onChunk = { partial ->
-                        _aiState.value = AiUiState.Streaming(partial)
+        viewModelScope.launch {
+            repository.addAiMessage("user", mode, displayPrompt, attachmentName)
+            executeAiRequest(req)
+        }
+    }
+
+    fun retryLastAiPrompt() {
+        val req = lastAiRequest ?: return
+        viewModelScope.launch {
+            executeAiRequest(req)
+        }
+    }
+
+    private suspend fun executeAiRequest(req: PendingAiRequest) {
+        _aiState.value = AiUiState.Loading
+        try {
+            val fullText = aiEngine.streamResponse(
+                mode = req.mode,
+                userInput = req.userInput,
+                attachedDocumentText = req.attachmentText,
+                attachedName = req.attachmentName,
+                language = preferences.value.language,
+                targetTranslationLang = req.targetLang,
+                onChunk = { partial ->
+                    _aiState.value = AiUiState.Streaming(partial)
+                }
+            )
+            if (fullText.isNotBlank()) {
+                repository.addAiMessage("model", req.mode, fullText, req.attachmentName)
+                _aiState.value = AiUiState.Idle
+            } else {
+                _aiState.value = AiUiState.Error(
+                    if (preferences.value.language == AppLanguage.ID) {
+                        "Model AI mengembalikan respons kosong."
+                    } else {
+                        "Model returned an empty response."
                     }
                 )
-                if (fullText.isNotBlank()) {
-                    repository.addAiMessage("model", mode, fullText, attachmentName)
-                    _aiState.value = AiUiState.Idle
-                } else {
-                    _aiState.value = AiUiState.Error("Model returned an empty response.")
-                }
-            } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "AI timed out", e)
-                _aiState.value = AiUiState.Error("Request timed out. Check connection and try again.")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "AI request failed", e)
-                _aiState.value = AiUiState.Error(
-                    e.localizedMessage ?: "AI request failed. Please check internet connection."
-                )
             }
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "AI timed out", e)
+            _aiState.value = AiUiState.Error(
+                if (preferences.value.language == AppLanguage.ID) {
+                    "Waktu tunggu habis. Periksa koneksi internet dan coba lagi."
+                } else {
+                    "Request timed out. Check connection and try again."
+                }
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "AI request failed", e)
+            _aiState.value = AiUiState.Error(formatAiError(e))
         }
+    }
+
+    private fun formatAiError(e: Exception): String {
+        val isId = preferences.value.language == AppLanguage.ID
+        val base = buildString {
+            append(e.javaClass.simpleName)
+            val msg = e.localizedMessage?.takeIf { it.isNotBlank() }
+            if (msg != null) append(": ").append(msg)
+            val causeMsg = e.cause?.localizedMessage?.takeIf { it.isNotBlank() && it != msg }
+            if (causeMsg != null) append(" (").append(causeMsg).append(")")
+        }
+        val lower = base.lowercase()
+        val initErr = AppCheckStatus.lastInitError
+        val hint = when {
+            initErr != null ->
+                if (isId) "\n\nInfo App Check: $initErr" else "\n\nApp Check init info: $initErr"
+            "app check" in lower || "recaptcha" in lower || "403" in lower || "attestation" in lower ->
+                if (isId) {
+                    "\n\nKemungkinan penyebab: verifikasi App Check/reCAPTCHA ditolak pada APK Release yang ditandatangani dengan keystore berbeda dari yang terdaftar di Firebase."
+                } else {
+                    "\n\nLikely cause: App Check/reCAPTCHA attestation was rejected (e.g. a Release APK signed with a keystore not registered in Firebase)."
+                }
+            "unable to resolve host" in lower || "failed to connect" in lower || "network" in lower ->
+                if (isId) "\n\nPeriksa koneksi internet perangkat Anda." else "\n\nPlease check your internet connection."
+            else -> ""
+        }
+        return base + hint
     }
 
     fun clearAiHistory() {
         viewModelScope.launch {
             repository.clearAiHistory()
+            lastAiRequest = null
             _aiState.value = AiUiState.Idle
         }
     }

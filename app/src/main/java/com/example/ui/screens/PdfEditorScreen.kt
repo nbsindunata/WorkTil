@@ -13,9 +13,12 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -49,6 +52,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -56,6 +60,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -106,6 +111,7 @@ fun PdfEditorScreen(
 
     var activeTool by remember { mutableStateOf(OverlayType.SIGNATURE) }
     var selectedSig by remember(signatures) { mutableStateOf(signatures.firstOrNull()) }
+    var sigScale by remember { mutableFloatStateOf(0.20f) }
     val overlays = remember { mutableStateListOf<PdfAnnotationOverlay>() }
     val currentStroke = remember { mutableStateListOf<Pair<Float, Float>>() }
 
@@ -118,7 +124,7 @@ fun PdfEditorScreen(
     LaunchedEffect(doc.id, pageIndex) {
         val file = File(doc.filePath)
         pageCount = viewModel.pdfEngine.getPageCount(file).coerceAtLeast(1)
-        pageBmp = viewModel.pdfEngine.renderPage(file, pageIndex.coerceIn(0, pageCount - 1), 1100, false)
+        pageBmp = viewModel.pdfEngine.renderPage(file, pageIndex.coerceIn(0, pageCount - 1), 1800, false)
     }
 
     Scaffold(
@@ -209,6 +215,32 @@ fun PdfEditorScreen(
                         }
                     }
                 }
+                if (signatures.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            if (s.lang == AppLanguage.ID) "Ukuran TTD" else "Size",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Slider(
+                            value = sigScale,
+                            onValueChange = { sigScale = it },
+                            valueRange = 0.08f..0.42f,
+                            modifier = Modifier.weight(1f).height(28.dp)
+                        )
+                        Text(
+                            "${(sigScale * 100).roundToInt()}%",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = JetBrainsMono
+                        )
+                    }
+                }
             }
 
             Text(
@@ -222,26 +254,41 @@ fun PdfEditorScreen(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
             )
 
-            // Interactive Page Canvas
-            Box(
+            val sigBitmaps = remember(signatures) {
+                signatures.mapNotNull { sig ->
+                    runCatching {
+                        if (File(sig.imagePath).exists()) sig.imagePath to BitmapFactory.decodeFile(sig.imagePath) else null
+                    }.getOrNull()
+                }.toMap()
+            }
+
+            // Interactive Page Canvas with true PDF page aspect ratio
+            BoxWithConstraints(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
                     .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                    .padding(14.dp),
+                    .padding(12.dp),
                 contentAlignment = Alignment.Center
             ) {
                 val bmp = pageBmp
                 if (bmp == null) {
                     CircularProgressIndicator()
                 } else {
+                    val pageAspect = bmp.width.toFloat() / bmp.height.coerceAtLeast(1)
+                    val boxAspect = maxWidth.value / maxHeight.value.coerceAtLeast(1f)
+                    val pageBoxModifier = if (pageAspect > boxAspect) {
+                        Modifier.fillMaxWidth().aspectRatio(pageAspect)
+                    } else {
+                        Modifier.fillMaxHeight().aspectRatio(pageAspect)
+                    }
+
                     Box(
-                        modifier = Modifier
-                            .fillMaxSize()
+                        modifier = pageBoxModifier
                             .clip(RoundedCornerShape(8.dp))
                             .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp))
                             .background(Color.White)
-                            .pointerInput(activeTool, pageIndex, selectedSig) {
+                            .pointerInput(activeTool, pageIndex, selectedSig, sigScale, bmp) {
                                 if (activeTool == OverlayType.FREEHAND) {
                                     detectDragGestures(
                                         onDragStart = { offset ->
@@ -271,21 +318,34 @@ fun PdfEditorScreen(
                                     )
                                 } else {
                                     detectTapGestures { offset ->
-                                        val fx = (offset.x / size.width).coerceIn(0.02f, 0.86f)
-                                        val fy = (offset.y / size.height).coerceIn(0.02f, 0.90f)
+                                        val rawFx = (offset.x / size.width).coerceIn(0f, 1f)
+                                        val rawFy = (offset.y / size.height).coerceIn(0f, 1f)
+                                        val fx = rawFx.coerceIn(0.02f, 0.86f)
+                                        val fy = rawFy.coerceIn(0.02f, 0.90f)
                                         when (activeTool) {
                                             OverlayType.TEXT, OverlayType.STICKY_NOTE -> textDialogPos = fx to fy
                                             OverlayType.SIGNATURE -> {
                                                 val sig = selectedSig
                                                 if (sig != null) {
+                                                    val sBmp = sigBitmaps[sig.imagePath]
+                                                    val sigAspect = if (sBmp != null) {
+                                                        sBmp.width.toFloat() / sBmp.height.coerceAtLeast(1)
+                                                    } else 2.2f
+                                                    var wFrac = sigScale.coerceIn(0.08f, 0.42f)
+                                                    var hFrac = (wFrac * pageAspect) / sigAspect
+                                                    val maxH = 0.28f
+                                                    if (hFrac > maxH) {
+                                                        hFrac = maxH
+                                                        wFrac = (hFrac * sigAspect) / pageAspect
+                                                    }
                                                     overlays.add(
                                                         PdfAnnotationOverlay(
                                                             pageIndex = pageIndex,
                                                             type = OverlayType.SIGNATURE,
-                                                            xFraction = (fx - 0.12f).coerceIn(0f, 0.72f),
-                                                            yFraction = (fy - 0.05f).coerceIn(0f, 0.86f),
-                                                            widthFraction = 0.28f,
-                                                            heightFraction = 0.11f,
+                                                            xFraction = (rawFx - wFrac / 2f).coerceIn(0f, (1f - wFrac).coerceAtLeast(0f)),
+                                                            yFraction = (rawFy - hFrac / 2f).coerceIn(0f, (1f - hFrac).coerceAtLeast(0f)),
+                                                            widthFraction = wFrac,
+                                                            heightFraction = hFrac,
                                                             imagePath = sig.imagePath
                                                         )
                                                     )
@@ -314,16 +374,9 @@ fun PdfEditorScreen(
                         Image(
                             bitmap = bmp.asImageBitmap(),
                             contentDescription = "PDF Page",
-                            contentScale = ContentScale.FillBounds,
+                            contentScale = ContentScale.Fit,
                             modifier = Modifier.fillMaxSize()
                         )
-                        val sigBitmaps = remember(signatures) {
-                            signatures.mapNotNull { sig ->
-                                runCatching {
-                                    if (File(sig.imagePath).exists()) sig.imagePath to BitmapFactory.decodeFile(sig.imagePath) else null
-                                }.getOrNull()
-                            }.toMap()
-                        }
                         Canvas(modifier = Modifier.fillMaxSize()) {
                             overlays.filter { it.pageIndex == pageIndex }.forEach { ov ->
                                 val x = ov.xFraction * size.width
@@ -343,10 +396,21 @@ fun PdfEditorScreen(
                                     OverlayType.SIGNATURE -> {
                                         val sBmp = ov.imagePath?.let { sigBitmaps[it] }
                                         if (sBmp != null) {
+                                            val boxW = w.coerceAtLeast(24f)
+                                            val boxH = h.coerceAtLeast(24f)
+                                            val imgRatio = sBmp.width.toFloat() / sBmp.height.coerceAtLeast(1)
+                                            val boxRatio = boxW / boxH
+                                            val (drawW, drawH) = if (imgRatio > boxRatio) {
+                                                boxW to (boxW / imgRatio)
+                                            } else {
+                                                (boxH * imgRatio) to boxH
+                                            }
+                                            val drawX = x + (boxW - drawW) / 2f
+                                            val drawY = y + (boxH - drawH) / 2f
                                             drawImage(
                                                 image = sBmp.asImageBitmap(),
-                                                dstOffset = IntOffset(x.roundToInt(), y.roundToInt()),
-                                                dstSize = IntSize(w.roundToInt().coerceAtLeast(40), h.roundToInt().coerceAtLeast(24))
+                                                dstOffset = IntOffset(drawX.roundToInt(), drawY.roundToInt()),
+                                                dstSize = IntSize(drawW.roundToInt().coerceAtLeast(16), drawH.roundToInt().coerceAtLeast(16))
                                             )
                                         }
                                     }

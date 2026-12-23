@@ -8,6 +8,8 @@ import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import com.example.core.data.CompressionLevel
 import kotlinx.coroutines.Dispatchers
@@ -24,33 +26,67 @@ enum class ScanFilter(val labelId: String, val labelEn: String) {
 
 class ImageEngine(private val context: Context) {
 
-    suspend fun decodeSampledBitmap(uri: Uri, maxDim: Int = 1600): Bitmap? =
+    suspend fun decodeSampledBitmap(uri: Uri, maxDim: Int = 1800): Bitmap? =
         withContext(Dispatchers.IO) {
             runCatching {
+                val orientation = context.contentResolver.openInputStream(uri)?.use { stream ->
+                    runCatching {
+                        ExifInterface(stream).getAttributeInt(
+                            ExifInterface.TAG_ORIENTATION,
+                            ExifInterface.ORIENTATION_NORMAL
+                        )
+                    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+                } ?: ExifInterface.ORIENTATION_NORMAL
+
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 context.contentResolver.openInputStream(uri)?.use {
                     BitmapFactory.decodeStream(it, null, bounds)
                 }
                 val sample = calculateInSampleSize(bounds.outWidth, bounds.outHeight, maxDim)
                 val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-                context.contentResolver.openInputStream(uri)?.use {
+                val decoded = context.contentResolver.openInputStream(uri)?.use {
                     BitmapFactory.decodeStream(it, null, opts)
-                }
+                } ?: return@withContext null
+
+                applyExifOrientation(decoded, orientation)
             }.getOrNull()
         }
 
-    suspend fun decodeFileBitmap(file: File, maxDim: Int = 1600): Bitmap? =
+    suspend fun decodeFileBitmap(file: File, maxDim: Int = 2200): Bitmap? =
         withContext(Dispatchers.IO) {
             if (!file.exists()) return@withContext null
             runCatching {
+                val orientation = runCatching {
+                    ExifInterface(file.absolutePath).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
+                }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(file.absolutePath, bounds)
                 val opts = BitmapFactory.Options().apply {
                     inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, maxDim)
                 }
-                BitmapFactory.decodeFile(file.absolutePath, opts)
+                val decoded = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return@withContext null
+                applyExifOrientation(decoded, orientation)
             }.getOrNull()
         }
+
+    private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            else -> return bitmap
+        }
+        val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        if (rotated !== bitmap) bitmap.recycle()
+        return rotated
+    }
 
     private fun calculateInSampleSize(w: Int, h: Int, maxDim: Int): Int {
         var sample = 1
@@ -65,9 +101,9 @@ class ImageEngine(private val context: Context) {
         destFile: File,
         level: CompressionLevel
     ): File = withContext(Dispatchers.IO) {
-        val w = (src.width * level.scaleFactor).toInt().coerceAtLeast(240)
-        val h = (src.height * level.scaleFactor).toInt().coerceAtLeast(240)
-        val scaled = Bitmap.createScaledBitmap(src, w, h, true)
+        val w = (src.width * level.scaleFactor).toInt().coerceAtLeast(320)
+        val h = (src.height * level.scaleFactor).toInt().coerceAtLeast(320)
+        val scaled = if (w == src.width && h == src.height) src else Bitmap.createScaledBitmap(src, w, h, true)
         FileOutputStream(destFile).use { fos ->
             scaled.compress(Bitmap.CompressFormat.JPEG, level.jpegQuality, fos)
         }
@@ -82,20 +118,47 @@ class ImageEngine(private val context: Context) {
             val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val pixels = IntArray(w * h)
             src.getPixels(pixels, 0, w, 0, 0, w, h)
-            for (i in pixels.indices) {
-                val p = pixels[i]
-                val r = Color.red(p)
-                val g = Color.green(p)
-                val b = Color.blue(p)
-                val lum = (0.299f * r + 0.587f * g + 0.114f * b).toInt()
-                pixels[i] = if (lum >= threshold) {
-                    Color.TRANSPARENT
-                } else {
-                    val alpha = ((threshold - lum) * 3).coerceIn(110, 255)
-                    Color.argb(alpha, (r * 0.7f).toInt(), (g * 0.75f).toInt(), (b * 0.85f).toInt())
+            var minX = w
+            var minY = h
+            var maxX = -1
+            var maxY = -1
+            for (y in 0 until h) {
+                val rowOffset = y * w
+                for (x in 0 until w) {
+                    val idx = rowOffset + x
+                    val p = pixels[idx]
+                    val r = Color.red(p)
+                    val g = Color.green(p)
+                    val b = Color.blue(p)
+                    val a = Color.alpha(p)
+                    val lum = (0.299f * r + 0.587f * g + 0.114f * b).toInt()
+                    if (a < 25 || lum >= threshold) {
+                        pixels[idx] = Color.TRANSPARENT
+                    } else {
+                        val alpha = ((threshold - lum) * 3.5f).toInt().coerceIn(135, 255)
+                        pixels[idx] = Color.argb(alpha, r, g, b)
+                        if (x < minX) minX = x
+                        if (x > maxX) maxX = x
+                        if (y < minY) minY = y
+                        if (y > maxY) maxY = y
+                    }
                 }
             }
             out.setPixels(pixels, 0, w, 0, 0, w, h)
+            if (maxX >= minX && maxY >= minY) {
+                val pad = (maxOf(w, h) * 0.02f).toInt().coerceIn(6, 20)
+                val cropLeft = (minX - pad).coerceAtLeast(0)
+                val cropTop = (minY - pad).coerceAtLeast(0)
+                val cropRight = (maxX + pad + 1).coerceAtMost(w)
+                val cropBottom = (maxY + pad + 1).coerceAtMost(h)
+                val cropW = (cropRight - cropLeft).coerceAtLeast(1)
+                val cropH = (cropBottom - cropTop).coerceAtLeast(1)
+                if (cropW < w || cropH < h) {
+                    val trimmed = Bitmap.createBitmap(out, cropLeft, cropTop, cropW, cropH)
+                    out.recycle()
+                    return@withContext trimmed
+                }
+            }
             out
         }
 
