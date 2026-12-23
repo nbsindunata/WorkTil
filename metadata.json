@@ -1,0 +1,6 @@
+{
+  "name": "WorkTil",
+  "description": "All-in-one offline-first document utility with e-Signature, PDF viewer/editor, converter, compressor, scanner/OCR, templates, quick tools, and AI Document Assistant.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

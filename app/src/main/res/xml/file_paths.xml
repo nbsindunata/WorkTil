@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <files-path name="worktil_docs" path="documents/" />
+    <files-path name="worktil_sigs" path="signatures/" />
+    <files-path name="worktil_exports" path="exports/" />
+    <cache-path name="worktil_cache" path="." />
+</paths>
