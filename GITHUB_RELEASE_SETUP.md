@@ -5,7 +5,7 @@ Repository ini sudah dilengkapi GitHub Actions workflow di `.github/workflows/an
 ## Cara Pakai (Langsung Jalan)
 1. Push project ke branch `main` (atau buat tag versi seperti `v1.0.0`).
 2. GitHub Actions akan otomatis membangun file APK (`WorkTil-v1.0.<nomor>.apk` atau `WorkTil-<tag>.apk`).
-3. Setelah selesai, file APK langsung tersedia di menu **Releases** repository GitHub Anda (dan juga di tab **Actions → Artifacts**).
+3. Setelah selesai, file APK langsung tersedia di menu **Releases** repository GitHub Anda (tanpa memakai kuota *Actions Artifacts*).
 4. Anda juga bisa memicu build manual kapan saja lewat **Actions → Build & Release APK → Run workflow**.
 
 ## Opsional: Tanda Tangan Rilis Permanen (Direkomendasikan untuk Update / Play Store)

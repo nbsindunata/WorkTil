@@ -107,13 +107,6 @@ jobs:
           cp "$APK_SOURCE" "dist/${{ steps.meta.outputs.apk_name }}"
           ls -lh dist/
 
-      - name: Upload APK as workflow artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.meta.outputs.apk_name }}
-          path: dist/${{ steps.meta.outputs.apk_name }}
-          if-no-files-found: error
-
       - name: Publish GitHub Release with APK
         uses: softprops/action-gh-release@v2
         with:
